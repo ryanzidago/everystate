@@ -1,5 +1,0 @@
----
-"everystate": patch
----
-
-`TLCExt!Trace` works during model checking: in an invariant, an action, a constraint, a property, the initial predicate and an `ALIAS` it is the behaviour from an initial state to the state, as in TLC, where it used to be an error ("Trace is not available in this context."). A `POSTCONDITION` is now evaluated after a violation too (an invariant, a property, a deadlock, a temporal counterexample; also in simulation), once the violation has been printed, with `TLCExt!CounterExample` the behaviour that violates, so a specification can export its counterexample (`JsonSerialize("trace.json", ToTrace(CounterExample))`). A postcondition that does not hold then is reported and the exit status stays that of the violation, as in TLC. `CounterExample` prints its fields in TLC's order (`state`, then `action`). A specification that reads `Trace` keeps its states in memory and is searched by one worker (`-workers N` says so): a model of 172,286 states takes 1.5 s that way and 0.7 s without `Trace` (TLC: 8.9 s). `Trace` in simulation is still an error.

@@ -1,5 +1,0 @@
----
-"everystate": patch
----
-
-When an expression of the specification cannot be evaluated (a function applied outside its domain, `Head` of an empty sequence, a failed `Assert`, a recursion without end), the run now ends as TLC's does: the same exit status (75 in most places, 14 for `Assert`, 255 for an error in a temporal property; before it was 255 or 76 almost everywhere), the same counts of states generated, distinct and left on the queue, and the same behaviour printed. This holds in the initial predicate, the next-state relation, invariants, constraints, action constraints, action properties, the VIEW, temporal properties and fairness conditions, with any number of workers: of 945 small models compared with TLC, 32 still differ (CONFORMANCE.md says where). A successor state with an undefined variable is counted as TLC counts it. Errors that are a standard module's own (`Head` of an empty sequence, a division by zero) are printed without the "TLC threw an unexpected exception" wrapper, as TLC prints them. Runs without an evaluation error are unchanged.

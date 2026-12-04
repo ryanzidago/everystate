@@ -20,7 +20,7 @@ dependencies = [
 
 [[package]]
 name = "everystate"
-version = "0.4.6"
+version = "0.4.7"
 dependencies = [
  "mimalloc",
  "rusqlite",

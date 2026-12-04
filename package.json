@@ -1,6 +1,6 @@
 {
   "name": "everystate",
-  "version": "0.4.6",
+  "version": "0.4.7",
   "description": "A lightning-fast TLA+ model checker (TLC-compatible, no Java needed). Prebuilt native binaries, with a WebAssembly build for use from JavaScript.",
   "type": "module",
   "license": "MIT",

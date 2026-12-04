@@ -1,5 +1,0 @@
----
-"everystate": patch
----
-
-Checking temporal properties (and `-dump`) needs far less memory. The states of the recorded graph are kept as four bytes per variable, with every distinct value stored once, instead of as values; with several workers every state used to be rebuilt as values of its own at the end of the search, which is where most of the memory went. The steps of the graph are kept in flat arrays instead of two vectors per state, and under a VIEW or SYMMETRY the state each step leads to is kept the same way as the states. On a model of 482,756 large states peak memory goes from 462 MB to 160 MB with one worker and from 1,404 MB to 236 MB with four; on one of 1,267,765 small states and 6.5 million steps from 981 MB to 662 MB and from 2,388 MB to 727 MB; on a 204,041-state model under a VIEW from 1,920 MB to 161 MB with four workers. Run times are within a few percent of what they were, and mostly shorter (16.3 s to 12.8 s and 27.1 s to 20.5 s on the first two with four workers). Results are unchanged.
