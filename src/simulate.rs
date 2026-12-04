@@ -20,6 +20,7 @@
 use crate::ast::{Res, E};
 use crate::checker::*;
 use crate::cli::{report, result_json_with, state_text, Reporter};
+use crate::conform::{to_json, Json};
 use crate::eval::*;
 use crate::intern::*;
 use crate::liveness::{check_postconditions, PreparedLiveness};
@@ -46,6 +47,8 @@ pub struct SimOptions {
     pub check_deadlock: bool,
     /// `file=PREFIX`: every behaviour is written to `PREFIX_0_<n>` as a TLA+ module.
     pub trace_file: Option<String>,
+    /// `format=json`: write traces as JSON (`PREFIX_0_<n>.json`) with action parameters.
+    pub trace_json: bool,
 }
 
 /// splitmix64: small, seedable and identical on every target.
@@ -204,7 +207,7 @@ impl<'a, 'o> Sim<'a, 'o> {
 
     /// The successors of `s` by one action, in enumeration order.
     /// `defers`: for a successor that `TLCDefer` was evaluated for, its index in `out` and the expression.
-    fn action_successors(&self, s: &StateRef, ai: usize, out: &mut Vec<StateRef>, defers: &mut Vec<(usize, Value)>) -> R<()> {
+    fn action_successors(&self, s: &StateRef, ai: usize, out: &mut Vec<StateRef>, defers: &mut Vec<(usize, Value)>, out_params: &mut Vec<Vec<(String, Value)>>) -> R<()> {
         let ev = self.ev;
         let n = self.nvars;
         let actions = &self.model.actions;
@@ -217,7 +220,11 @@ impl<'a, 'o> Sim<'a, 'o> {
         ev.call_depth.set(0);
         ev.n_assigned.set(0);
         ev.deferred.take();
-        ev.enumerate(a.e, &a.ctx, &mut || {
+        let record = self.opts.trace_json;
+        let static_binds = if record { ev.collect_ctx_bindings(&a.ctx, &None) } else { vec![] };
+        ev.quant_bindings.borrow_mut().clear();
+        ev.record_bindings.set(record);
+        let r = ev.enumerate(a.e, &a.ctx, &mut || {
             for k in 0..n {
                 if nxt.is_undef(k) {
                     let missing = self.ck.missing(nxt);
@@ -235,17 +242,30 @@ impl<'a, 'o> Sim<'a, 'o> {
                 }
             }
             out.push(StateData::new(nxt.snapshot(n)));
+            if record {
+                let mut params: Vec<(String, Value)> = Vec::with_capacity(static_binds.len() + ev.quant_bindings.borrow().len());
+                for (nm, val) in &static_binds {
+                    params.push((name_str(*nm).to_string(), val.clone()));
+                }
+                for (nm, val) in ev.quant_bindings.borrow().iter() {
+                    params.push((name_str(*nm).to_string(), val.clone()));
+                }
+                out_params.push(params);
+            }
             // (the next successor of the same enumeration has none unless TLCDefer is evaluated again)
             if let Some(d) = ev.deferred.take() {
                 defers.push((out.len() - 1, d));
             }
             Ok(())
-        })
+        });
+        ev.record_bindings.set(false);
+        ev.quant_bindings.borrow_mut().clear();
+        r
     }
 
     /// One step from the last state of `trace`: the chosen successor and its action, `None` when no
     /// action has an admissible successor and deadlock is not an error, or the error to report.
-    fn step(&mut self, trace: &[TraceStep], succs: &mut Vec<StateRef>, keep: &mut Vec<StateRef>) -> Result<Option<(StateRef, usize)>, SimOutcome> {
+    fn step(&mut self, trace: &[TraceStep], succs: &mut Vec<StateRef>, keep: &mut Vec<StateRef>) -> Result<Option<(StateRef, usize, Vec<(String, Value)>)>, SimOutcome> {
         let m = self.model;
         let ev = self.ev;
         let s = trace[trace.len() - 1].state.clone();
@@ -266,13 +286,15 @@ impl<'a, 'o> Sim<'a, 'o> {
         for _ in 0..n {
             succs.clear();
             keep.clear();
+            let mut succ_params: Vec<Vec<(String, Value)>> = vec![];
+            let mut keep_params: Vec<Vec<(String, Value)>> = vec![];
             // The expression deferred (`TLCDefer`) for each kept successor, and whether it was deferred by
             // a predicate on the successor alone: TLC runs the last one, for the successor it chooses.
             let mut defers: Vec<(usize, Value)> = vec![];
             let mut kept_defer: Vec<Option<(Value, bool)>> = vec![];
             ev.stats.level.set(lvl);
             self.partial.borrow_mut().take();
-            if let Err(e) = self.action_successors(&s, index, succs, &mut defers) {
+            if let Err(e) = self.action_successors(&s, index, succs, &mut defers, &mut succ_params) {
                 self.stats.generated += ev.extra_generated.replace(0);
                 return Err(match *e {
                     Fail::Check { status, message } => {
@@ -357,6 +379,9 @@ impl<'a, 'o> Sim<'a, 'o> {
                     Ok(true) => {
                         keep.push(t.clone());
                         kept_defer.push(defer);
+                        if self.opts.trace_json {
+                            keep_params.push(succ_params[ti].clone());
+                        }
                     }
                     Ok(false) => {}
                 }
@@ -364,6 +389,7 @@ impl<'a, 'o> Sim<'a, 'o> {
             if !keep.is_empty() {
                 let k = self.rng.below(keep.len());
                 let t = keep[k].clone();
+                let params = if self.opts.trace_json { std::mem::take(&mut keep_params[k]) } else { vec![] };
                 if let Some((d, on_state)) = kept_defer[k].take() {
                     if on_state {
                         ev.set_state(&t, None);
@@ -379,7 +405,7 @@ impl<'a, 'o> Sim<'a, 'o> {
                         return Err(self.outcome(self.error(self.ck.describe_err(&e, true), Some(self.compress(trace, Some((&t, index))))), false, true));
                     }
                 }
-                return Ok(Some((t, index)));
+                return Ok(Some((t, index, params)));
             }
             index = (index + stride) % n;
         }
@@ -495,6 +521,40 @@ impl<'a, 'o> Sim<'a, 'o> {
         out += "=================================================\n";
         let host = self.ev.host.borrow().clone();
         host.write_file(&file, out.as_bytes())
+    }
+
+    fn state_json(&self, state: &StateRef) -> Json {
+        Json::Obj((0..self.nvars).map(|k| (self.model.vars[k].name.to_string(), to_json(&state.get(k)))).collect())
+    }
+
+    /// `file=PREFIX,format=json`: the behaviour as a JSON file with action parameters and before/after states.
+    fn write_trace_json(&self, prefix: &str, number: u64, trace: &[TraceStep], step_params: &[Vec<(String, Value)>]) -> Result<(), String> {
+        let file = format!("{}_0_{}.json", prefix, number);
+        let initial = self.state_json(&trace[0].state);
+        let mut steps = vec![];
+        let mut prev = &trace[0].state;
+        for (i, t) in trace.iter().enumerate().skip(1) {
+            if same_state(prev, &t.state, self.nvars) {
+                continue;
+            }
+            let action = t.action.map(|a| self.model.actions[a].name.clone()).unwrap_or_default();
+            let params = Json::Obj(step_params[i].iter().map(|(k, v)| (k.clone(), to_json(v))).collect());
+            steps.push(Json::Obj(vec![
+                ("action".to_string(), Json::Str(action)),
+                ("params".to_string(), params),
+                ("before".to_string(), self.state_json(prev)),
+                ("after".to_string(), self.state_json(&t.state)),
+            ]));
+            prev = &t.state;
+        }
+        let doc = Json::Obj(vec![
+            ("seed".to_string(), Json::Int(self.opts.seed)),
+            ("trace".to_string(), Json::Int(number as i64)),
+            ("initial".to_string(), initial),
+            ("steps".to_string(), Json::Arr(steps)),
+        ]);
+        let host = self.ev.host.borrow().clone();
+        host.write_file(&file, format!("{}\n", doc.text()).as_bytes())
     }
 }
 
@@ -615,20 +675,26 @@ fn run(sim: &mut Sim, events: &mut dyn SimEvents) -> SimOutcome {
     let first = init_label(model);
     let mut last_progress = ev.host.borrow().now_ms();
     let mut trace: Vec<TraceStep> = vec![];
+    let mut step_params: Vec<Vec<(String, Value)>> = vec![];
     let (mut succs, mut keep): (Vec<StateRef>, Vec<StateRef>) = (vec![], vec![]);
     let limit = opts.num.map(|n| n.max(1));
     while limit.map_or(true, |n| sim.stats.traces < n) && !ev.stats.stop_requested.get() {
         sim.stats.traces += 1;
         ev.stats.traces.set(sim.stats.traces as i64);
         trace.clear();
+        step_params.clear();
         trace.push(TraceStep { state: start[sim.rng.below(start.len())].clone(), action: None, id: 0 });
+        step_params.push(vec![]);
         let mut steps: u32 = 0;
         while opts.depth.map_or(true, |d| steps < d) && !ev.stats.stop_requested.get() {
             steps = steps.saturating_add(1);
             match sim.step(&trace, &mut succs, &mut keep) {
                 Err(out) => return out,
                 Ok(None) => break,
-                Ok(Some((t, a))) => trace.push(TraceStep { state: t, action: Some(a), id: trace.len() as i64 }),
+                Ok(Some((t, a, params))) => {
+                    trace.push(TraceStep { state: t, action: Some(a), id: trace.len() as i64 });
+                    step_params.push(params);
+                }
             }
             sim.stats.longest = sim.stats.longest.max(trace.len().min(u32::MAX as usize) as u32);
             if steps & 255 == 0 {
@@ -645,7 +711,12 @@ fn run(sim: &mut Sim, events: &mut dyn SimEvents) -> SimOutcome {
             return sim.outcome(r, summary, true);
         }
         if let Some(prefix) = &opts.trace_file {
-            if let Err(e) = sim.write_trace(prefix, sim.stats.traces - 1, &trace, &first) {
+            let res = if opts.trace_json {
+                sim.write_trace_json(prefix, sim.stats.traces - 1, &trace, &step_params)
+            } else {
+                sim.write_trace(prefix, sim.stats.traces - 1, &trace, &first)
+            };
+            if let Err(e) = res {
                 return sim.outcome(sim.error(format!("Failed to write the trace file: {}", e), None), true, true);
             }
         }
@@ -672,6 +743,7 @@ pub struct SimArgs {
     on: bool,
     num: Option<u64>,
     file: Option<String>,
+    json: bool,
     depth: Option<i64>,
     seed: Option<i64>,
     aril: Option<i64>,
@@ -687,13 +759,19 @@ impl SimArgs {
         if flag == "-simulate" {
             self.on = true;
             if let Some(a) = argv.get(*i + 1) {
-                if a.contains("stats=") || a.contains("file=") || a.contains("num=") || a.contains("sched") {
+                if a.contains("stats=") || a.contains("file=") || a.contains("num=") || a.contains("sched") || a.contains("format=") {
                     *i += 1;
                     for part in a.split(',') {
                         if let Some(n) = part.strip_prefix("num=") {
                             self.num = Some(n.parse::<i64>().map_err(|_| format!("Error: An integer for the number of traces required. But encountered {}", n))?.max(0) as u64);
                         } else if let Some(f) = part.strip_prefix("file=") {
                             self.file = Some(f.to_string());
+                        } else if let Some(fmt) = part.strip_prefix("format=") {
+                            match fmt {
+                                "json" => self.json = true,
+                                "tla" => self.json = false,
+                                other => return Err(format!("Error: Unknown simulation trace format '{}'; expected 'tla' or 'json'.", other)),
+                            }
                         }
                         // stats=... and sched=... select reports and schedulers everystate does not have
                     }
@@ -737,6 +815,7 @@ impl SimArgs {
             aril: self.aril.unwrap_or(0),
             check_deadlock: true,
             trace_file: self.file.clone(),
+            trace_json: self.json,
         })
     }
 }
@@ -825,4 +904,79 @@ pub(crate) fn run_cli(rep: &Reporter, model: &Model, opts: &SimOptions, deadlock
         progress_line(rep, &out.stats);
     }
     code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::conform::{parse_json, Json};
+    use crate::host::Host;
+    use std::rc::Rc;
+
+    struct MemHost(RefCell<HashMap<String, String>>);
+    impl Host for MemHost {
+        fn read_file(&self, p: &str) -> Result<Vec<u8>, String> { Err(p.into()) }
+        fn write_file(&self, p: &str, d: &[u8]) -> Result<(), String> {
+            self.0.borrow_mut().insert(p.to_string(), String::from_utf8(d.to_vec()).map_err(|e| e.to_string())?);
+            Ok(())
+        }
+        fn append_file(&self, p: &str, _: &[u8]) -> Result<(), String> { Err(p.into()) }
+        fn exists(&self, _: &str) -> bool { false }
+        fn env(&self) -> Vec<(String, String)> { vec![] }
+        fn exec(&self, _: &[String], _: Option<&[(String, String)]>) -> Result<(i32, String, String), String> { Err("no exec".into()) }
+        fn print(&self, _: &str) {}
+        fn now_ms(&self) -> f64 { 0.0 }
+    }
+
+    #[test]
+    fn simulate_format_json_records_static_and_dynamic_quantifier_params() {
+        let tla = r#"---- MODULE QuantParams ----
+EXTENDS Integers
+VARIABLES bal, orders
+Init == bal = 2 /\ orders = [o \in 1..2 |-> 0]
+Spend ==
+    \E o \in 1..2:
+        /\ orders[o] = 0
+        /\ bal > 0
+        /\ \E amt \in 1..bal:
+            /\ bal' = bal - amt
+            /\ orders' = [orders EXCEPT ![o] = amt]
+Next == Spend
+===="#;
+        let cfg = crate::cfg::parse_config("INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n").unwrap();
+        let host = Rc::new(MemHost(RefCell::new(HashMap::new())));
+        let model = crate::model::build_model(
+            "QuantParams",
+            Box::new(move |n| if n == "QuantParams" { Some(tla.to_string()) } else { crate::bundled::BUNDLED.iter().find(|(k, _)| *k == n).map(|(_, s)| s.to_string()) }),
+            &cfg,
+            host.clone(),
+        ).unwrap();
+        let mut args = SimArgs::default();
+        let argv = vec!["-simulate".into(), "num=2,file=trace,format=json".into()];
+        let mut i = 0;
+        args.parse(&argv, &mut i).unwrap();
+        let mut opts = args.options(false, 0.0).unwrap();
+        opts.seed = 1;
+        opts.depth = Some(3);
+        opts.check_deadlock = false;
+        let out = simulate(&model, &opts, &mut NoSimEvents);
+        assert_eq!(out.result.status, "ok");
+        let files = host.0.borrow();
+        assert_eq!(files.len(), 2);
+        let doc = parse_json(&files["trace_0_0.json"]).unwrap();
+        let Json::Obj(top) = doc else { panic!("expected object") };
+        assert!(top.iter().any(|(k, _)| k == "initial"));
+        let steps = match top.iter().find(|(k, _)| k == "steps").map(|(_, v)| v) {
+            Some(Json::Arr(s)) => s,
+            _ => panic!("expected steps array"),
+        };
+        assert!(!steps.is_empty());
+        let Json::Obj(step0) = &steps[0] else { panic!("expected step object") };
+        assert_eq!(step0.iter().find(|(k, _)| k == "action").map(|(_, v)| v), Some(&Json::Str("Spend".into())));
+        assert!(step0.iter().any(|(k, _)| k == "before"));
+        assert!(step0.iter().any(|(k, _)| k == "after"));
+        let Some(Json::Obj(params)) = step0.iter().find(|(k, _)| k == "params").map(|(_, v)| v) else { panic!("expected params") };
+        assert!(params.iter().any(|(k, v)| k == "o" && matches!(v, Json::Int(1 | 2))));
+        assert!(params.iter().any(|(k, v)| k == "amt" && matches!(v, Json::Int(1 | 2))));
+    }
 }

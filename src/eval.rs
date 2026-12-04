@@ -539,6 +539,8 @@ pub struct Evaluator {
     /// lazily built records for TLCGet("spec")
     pub spec_info: RefCell<Option<Box<dyn Fn() -> R<Value>>>>,
     pub rng: Cell<u64>,
+    pub record_bindings: Cell<bool>,
+    pub quant_bindings: RefCell<Vec<(Name, Value)>>,
     pub(crate) at: Name,
     lambda: Name,
     enabled_mark: Name,
@@ -590,6 +592,8 @@ impl Evaluator {
             trace_stack: RefCell::new(Vec::new()),
             spec_info: RefCell::new(None),
             rng: Cell::new(0x9E3779B97F4A7C15),
+            record_bindings: Cell::new(false),
+            quant_bindings: RefCell::new(Vec::new()),
             at: name("@"),
             lambda: name("LAMBDA"),
             enabled_mark: name("\u{0}enabled"),
@@ -600,6 +604,27 @@ impl Evaluator {
 
     pub fn set_tracing(&self, on: bool) {
         self.tracing.set(on);
+    }
+
+    pub fn collect_ctx_bindings(&self, ctx: &C, stop_at: &C) -> Vec<(Name, Value)> {
+        let mut out = vec![];
+        let mut cur = ctx.clone();
+        while let Some(node) = cur {
+            if let Some(stop) = stop_at {
+                if Rc::ptr_eq(&node, stop) {
+                    break;
+                }
+            }
+            if !node.env {
+                if let Bind::Val(v) = &node.val {
+                    let val = self.unthunk(v).unwrap_or_else(|_| v.clone());
+                    out.push((node.name, val));
+                }
+            }
+            cur = node.next.clone();
+        }
+        out.reverse();
+        out
     }
     pub fn fail<T>(&self, msg: String, n: N) -> R<T> {
         Err(Box::new(Fail::Tla(TlaError { msg, loc: Some(n.loc), module: n.module_str(), kind: "eval" })))
@@ -2869,10 +2894,22 @@ impl Evaluator {
             E::Quant { forall, bounds, body } => {
                 let body: N = body;
                 if !*forall {
-                    self.for_bindings(bounds, ctx, &mut |c| {
-                        self.enumerate(body, c, k)?;
-                        Ok(false)
-                    })?;
+                    if self.record_bindings.get() {
+                        self.for_bindings(bounds, ctx, &mut |c| {
+                            let saved = self.quant_bindings.borrow().len();
+                            let added = self.collect_ctx_bindings(c, ctx);
+                            self.quant_bindings.borrow_mut().extend(added);
+                            let res = self.enumerate(body, c, k);
+                            self.quant_bindings.borrow_mut().truncate(saved);
+                            res?;
+                            Ok(false)
+                        })?;
+                    } else {
+                        self.for_bindings(bounds, ctx, &mut |c| {
+                            self.enumerate(body, c, k)?;
+                            Ok(false)
+                        })?;
+                    }
                     return Ok(());
                 }
                 // \A is a conjunction over all bindings

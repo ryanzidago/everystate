@@ -158,6 +158,7 @@ pub unsafe extern "C" fn es_simulate(root: *mut u8, root_len: usize, cfg: *mut u
         aril: if aril.is_nan() { 0 } else { aril as i64 },
         check_deadlock: deadlock != 0,
         trace_file: None,
+        trace_json: false,
     };
     let json = run(&root, &cfg_text, deadlock != 0, Some(opts), false);
     RESULT.with(|r| {
