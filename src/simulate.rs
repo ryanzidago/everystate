@@ -244,11 +244,18 @@ impl<'a, 'o> Sim<'a, 'o> {
             out.push(StateData::new(nxt.snapshot(n)));
             if record {
                 let mut params: Vec<(String, Value)> = Vec::with_capacity(static_binds.len() + ev.quant_bindings.borrow().len());
+                let mut push_param = |key: String, val: Value| {
+                    if let Some(slot) = params.iter_mut().find(|(k, _)| k == &key) {
+                        slot.1 = val;
+                    } else {
+                        params.push((key, val));
+                    }
+                };
                 for (nm, val) in &static_binds {
-                    params.push((name_str(*nm).to_string(), val.clone()));
+                    push_param(name_str(*nm).to_string(), val.clone());
                 }
                 for (nm, val) in ev.quant_bindings.borrow().iter() {
-                    params.push((name_str(*nm).to_string(), val.clone()));
+                    push_param(name_str(*nm).to_string(), val.clone());
                 }
                 out_params.push(params);
             }
@@ -909,8 +916,9 @@ pub(crate) fn run_cli(rep: &Reporter, model: &Model, opts: &SimOptions, deadlock
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::conform::{parse_json, Json};
+    use crate::conform::{check_trace, parse_json, ConformOptions, Json};
     use crate::host::Host;
+    use std::collections::BTreeSet;
     use std::rc::Rc;
 
     struct MemHost(RefCell<HashMap<String, String>>);
@@ -928,6 +936,61 @@ mod tests {
         fn now_ms(&self) -> f64 { 0.0 }
     }
 
+    fn build_and_sim(name: &str, tla: &str, num: u64, depth: u32, seed: i64, json: bool) -> (Model, HashMap<String, String>) {
+        let cfg = crate::cfg::parse_config("INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n").unwrap();
+        let host = Rc::new(MemHost(RefCell::new(HashMap::new())));
+        let src = tla.to_string();
+        let mod_name = name.to_string();
+        let model = crate::model::build_model(
+            name,
+            Box::new(move |n| if n == mod_name { Some(src.clone()) } else { crate::bundled::BUNDLED.iter().find(|(k, _)| *k == n).map(|(_, s)| s.to_string()) }),
+            &cfg,
+            host.clone(),
+        ).unwrap();
+        let mut args = SimArgs::default();
+        let fmt = if json { "json" } else { "tla" };
+        let argv = vec!["-simulate".into(), format!("num={},file=trace,format={}", num, fmt)];
+        let mut i = 0;
+        args.parse(&argv, &mut i).unwrap();
+        let mut opts = args.options(false, 0.0).unwrap();
+        opts.seed = seed;
+        opts.depth = Some(depth);
+        opts.check_deadlock = false;
+        let out = simulate(&model, &opts, &mut NoSimEvents);
+        assert_eq!(out.result.status, "ok", "sim status {:?} msg {:?}", out.result.status, out.result.message);
+        let files = host.0.borrow().clone();
+        (model, files)
+    }
+
+    fn field<'a>(obj: &'a [(String, Json)], key: &str) -> &'a Json {
+        &obj.iter().find(|(k, _)| k == key).expect(key).1
+    }
+
+    type JsonStep = (String, Vec<(String, Json)>, Vec<(String, Json)>, Vec<(String, Json)>);
+
+    fn assert_json_trace_conforms(model: &Model, raw_json: &str) -> (Vec<(String, Json)>, Vec<JsonStep>) {
+        let Json::Obj(top) = parse_json(raw_json).unwrap() else { panic!("expected object") };
+        let Json::Obj(initial) = field(&top, "initial").clone() else { panic!("expected initial obj") };
+        let Json::Arr(steps_raw) = field(&top, "steps") else { panic!("expected steps arr") };
+        let mut lines = vec![Json::Obj(vec![("state".into(), Json::Obj(initial.clone()))]).text()];
+        let mut steps = vec![];
+        let mut expected_prev = initial.clone();
+        for s in steps_raw {
+            let Json::Obj(so) = s else { panic!("expected step obj") };
+            let Json::Str(act) = field(so, "action").clone() else { panic!("action") };
+            let Json::Obj(params) = field(so, "params").clone() else { panic!("params") };
+            let Json::Obj(before) = field(so, "before").clone() else { panic!("before") };
+            let Json::Obj(after) = field(so, "after").clone() else { panic!("after") };
+            assert_eq!(before, expected_prev, "step before mismatches previous state");
+            expected_prev = after.clone();
+            lines.push(Json::Obj(vec![("action".into(), Json::Str(act.clone())), ("state".into(), Json::Obj(after.clone()))]).text());
+            steps.push((act, params, before, after));
+        }
+        let rep = check_trace(model, &lines.join("\n"), &ConformOptions::default());
+        assert_eq!(rep.status, "conforms", "conform failed: {} (line {:?})", rep.message, rep.line);
+        (initial, steps)
+    }
+
     #[test]
     fn simulate_format_json_records_static_and_dynamic_quantifier_params() {
         let tla = r#"---- MODULE QuantParams ----
@@ -943,40 +1006,179 @@ Spend ==
             /\ orders' = [orders EXCEPT ![o] = amt]
 Next == Spend
 ===="#;
-        let cfg = crate::cfg::parse_config("INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n").unwrap();
-        let host = Rc::new(MemHost(RefCell::new(HashMap::new())));
-        let model = crate::model::build_model(
-            "QuantParams",
-            Box::new(move |n| if n == "QuantParams" { Some(tla.to_string()) } else { crate::bundled::BUNDLED.iter().find(|(k, _)| *k == n).map(|(_, s)| s.to_string()) }),
-            &cfg,
-            host.clone(),
-        ).unwrap();
-        let mut args = SimArgs::default();
-        let argv = vec!["-simulate".into(), "num=2,file=trace,format=json".into()];
-        let mut i = 0;
-        args.parse(&argv, &mut i).unwrap();
-        let mut opts = args.options(false, 0.0).unwrap();
-        opts.seed = 1;
-        opts.depth = Some(3);
-        opts.check_deadlock = false;
-        let out = simulate(&model, &opts, &mut NoSimEvents);
-        assert_eq!(out.result.status, "ok");
-        let files = host.0.borrow();
+        let (model, files) = build_and_sim("QuantParams", tla, 2, 3, 1, true);
         assert_eq!(files.len(), 2);
-        let doc = parse_json(&files["trace_0_0.json"]).unwrap();
-        let Json::Obj(top) = doc else { panic!("expected object") };
-        assert!(top.iter().any(|(k, _)| k == "initial"));
-        let steps = match top.iter().find(|(k, _)| k == "steps").map(|(_, v)| v) {
-            Some(Json::Arr(s)) => s,
-            _ => panic!("expected steps array"),
-        };
+        let (_, steps) = assert_json_trace_conforms(&model, &files["trace_0_0.json"]);
         assert!(!steps.is_empty());
-        let Json::Obj(step0) = &steps[0] else { panic!("expected step object") };
-        assert_eq!(step0.iter().find(|(k, _)| k == "action").map(|(_, v)| v), Some(&Json::Str("Spend".into())));
-        assert!(step0.iter().any(|(k, _)| k == "before"));
-        assert!(step0.iter().any(|(k, _)| k == "after"));
-        let Some(Json::Obj(params)) = step0.iter().find(|(k, _)| k == "params").map(|(_, v)| v) else { panic!("expected params") };
+        let (act, params, _, _) = &steps[0];
+        assert_eq!(act, "Spend");
         assert!(params.iter().any(|(k, v)| k == "o" && matches!(v, Json::Int(1 | 2))));
         assert!(params.iter().any(|(k, v)| k == "amt" && matches!(v, Json::Int(1 | 2))));
+    }
+
+    #[test]
+    fn simulate_format_json_nested_quantifiers_backtracking_and_branches() {
+        let tla = r#"---- MODULE NestedBranchBacktrack ----
+EXTENDS Integers
+VARIABLES x, y, branch
+Init == x = 0 /\ y = 0 /\ branch = "none"
+ActA ==
+    \E a \in 1..3:
+        /\ a = 2
+        /\ \E b \in a..(a + 1):
+            /\ b = a + 1
+            /\ x' = a
+            /\ y' = b
+            /\ branch' = "A"
+ActB ==
+    \/ (x = 0 /\ \E pick \in {7, 8}: x' = pick /\ y' = 0 /\ branch' = "B1")
+    \/ (x > 0 /\ \E alt \in {9}: x' = x /\ y' = alt /\ branch' = "B2")
+Next == ActA \/ ActB
+===="#;
+        let (model, files) = build_and_sim("NestedBranchBacktrack", tla, 12, 4, 7, true);
+        let mut saw_a = false;
+        let mut saw_b1 = false;
+        for f in files.values() {
+            let (_, steps) = assert_json_trace_conforms(&model, f);
+            for (act, p, before, after) in steps {
+                let p_map: HashMap<_, _> = p.into_iter().collect();
+                match act.as_str() {
+                    "ActA" => {
+                        saw_a = true;
+                        assert_eq!(p_map.get("a"), Some(&Json::Int(2)));
+                        assert_eq!(p_map.get("b"), Some(&Json::Int(3)));
+                        assert!(!p_map.contains_key("pick") && !p_map.contains_key("alt"));
+                        assert_eq!(after.iter().find(|(k, _)| k == "x").unwrap().1, Json::Int(2));
+                        assert_eq!(after.iter().find(|(k, _)| k == "y").unwrap().1, Json::Int(3));
+                    }
+                    "ActB" => {
+                        let b = after.iter().find(|(k, _)| k == "branch").unwrap().1.clone();
+                        if b == Json::Str("B1".into()) {
+                            saw_b1 = true;
+                            assert_eq!(before.iter().find(|(k, _)| k == "x").unwrap().1, Json::Int(0));
+                            assert!(matches!(p_map.get("pick"), Some(Json::Int(7 | 8))));
+                            assert_eq!(after.iter().find(|(k, _)| k == "x").unwrap().1, p_map["pick"]);
+                            assert!(!p_map.contains_key("alt") && !p_map.contains_key("a"));
+                        } else {
+                            assert_eq!(b, Json::Str("B2".into()));
+                            assert_eq!(p_map.get("alt"), Some(&Json::Int(9)));
+                            assert!(!p_map.contains_key("pick"));
+                        }
+                    }
+                    other => panic!("unexpected action {}", other),
+                }
+            }
+        }
+        assert!(saw_a && saw_b1, "expected both ActA and ActB branch B1 across traces");
+    }
+
+    #[test]
+    fn simulate_format_json_shadowed_and_reused_param_names_have_unique_keys() {
+        let tla = r#"---- MODULE ShadowedParams ----
+EXTENDS Integers
+VARIABLES v, w
+Init == v = 0 /\ w = 0
+Shadow ==
+    \E x \in 1..2:
+        /\ \E x \in 10..11:
+            /\ v' = x
+            /\ w' = x + 1
+Sibling ==
+    /\ (\E k \in {1}: k = 1)
+    /\ \E k \in {5}: v' = v /\ w' = k
+Next == Shadow \/ Sibling
+===="#;
+        let (model, files) = build_and_sim("ShadowedParams", tla, 10, 3, 11, true);
+        let mut saw_shadow = false;
+        let mut saw_sibling = false;
+        for f in files.values() {
+            let (_, steps) = assert_json_trace_conforms(&model, f);
+            for (act, p, _, after) in steps {
+                let keys: BTreeSet<_> = p.iter().map(|(k, _)| k.clone()).collect();
+                assert_eq!(keys.len(), p.len(), "duplicate param keys in {:?}", p);
+                if act == "Shadow" {
+                    saw_shadow = true;
+                    assert_eq!(p.len(), 1);
+                    let xv = &p.iter().find(|(k, _)| k == "x").unwrap().1;
+                    assert!(matches!(xv, Json::Int(10 | 11)), "expected inner x, got {:?}", xv);
+                    assert_eq!(&after.iter().find(|(k, _)| k == "v").unwrap().1, xv);
+                } else if act == "Sibling" {
+                    saw_sibling = true;
+                    assert_eq!(p, vec![("k".to_string(), Json::Int(5))]);
+                }
+            }
+        }
+        assert!(saw_shadow && saw_sibling);
+    }
+
+    #[test]
+    fn simulate_format_json_records_sequences_equiv_succs_and_multi_init() {
+        let tla = r#"---- MODULE ComplexValues ----
+EXTENDS Integers, Sequences
+VARIABLES initVal, rec, log, equiv
+Init == initVal \in {1, 2, 3} /\ rec = [tag |-> "init", seq |-> <<>>] /\ log = <<>> /\ equiv = 0
+PushRec ==
+    /\ log = <<>>
+    /\ \E item \in {[tag |-> "a", nums |-> <<1, 2>>], [tag |-> "b", nums |-> <<3>>]}:
+        /\ rec' = item
+        /\ log' = Append(log, item.tag)
+        /\ UNCHANGED <<initVal, equiv>>
+EquivStep ==
+    /\ equiv = 0
+    /\ \E w \in {10, 20}:
+        /\ equiv' = 1
+        /\ UNCHANGED <<initVal, rec, log>>
+Next == PushRec \/ EquivStep
+===="#;
+        let (model, files) = build_and_sim("ComplexValues", tla, 20, 4, 3, true);
+        let mut inits = BTreeSet::new();
+        let mut saw_rec = false;
+        let mut equiv_witnesses = BTreeSet::new();
+        for f in files.values() {
+            let (initial, steps) = assert_json_trace_conforms(&model, f);
+            let Json::Int(iv) = initial.iter().find(|(k, _)| k == "initVal").unwrap().1 else { panic!("initVal") };
+            assert!(matches!(iv, 1 | 2 | 3));
+            inits.insert(iv);
+            for (act, p, _, after) in steps {
+                if act == "PushRec" {
+                    saw_rec = true;
+                    let item = &p.iter().find(|(k, _)| k == "item").unwrap().1;
+                    let Json::Obj(rec_fields) = item else { panic!("expected record obj in params") };
+                    assert!(rec_fields.iter().any(|(k, v)| k == "nums" && matches!(v, Json::Arr(_))));
+                    assert_eq!(&after.iter().find(|(k, _)| k == "rec").unwrap().1, item);
+                } else if act == "EquivStep" {
+                    let Json::Int(w) = p.iter().find(|(k, _)| k == "w").unwrap().1 else { panic!("w") };
+                    assert!(matches!(w, 10 | 20));
+                    equiv_witnesses.insert(w);
+                    assert_eq!(after.iter().find(|(k, _)| k == "equiv").unwrap().1, Json::Int(1));
+                }
+            }
+        }
+        assert!(inits.len() >= 2, "expected multiple initial states across traces, saw {:?}", inits);
+        assert!(saw_rec && equiv_witnesses.len() == 2, "equiv witnesses: {:?}", equiv_witnesses);
+    }
+
+    #[test]
+    fn simulate_format_json_is_seed_deterministic_and_matches_tla_mode() {
+        let tla = r#"---- MODULE SeedParity ----
+EXTENDS Integers
+VARIABLES n, tag
+Init == n \in 0..1 /\ tag = "s"
+Step == \E d \in 1..3: n' = (n + d) % 5 /\ tag' = IF d = 2 THEN "two" ELSE "other"
+Next == Step
+===="#;
+        let (_, json_a) = build_and_sim("SeedParity", tla, 5, 5, 42, true);
+        let (_, json_b) = build_and_sim("SeedParity", tla, 5, 5, 42, true);
+        assert_eq!(json_a, json_b, "repeated simulation with same seed must be identical");
+        let (_, tla_out) = build_and_sim("SeedParity", tla, 5, 5, 42, false);
+        assert_eq!(json_a.len(), tla_out.len());
+        for i in 0..5 {
+            let jtxt = &json_a[&format!("trace_0_{}.json", i)];
+            let ttxt = &tla_out[&format!("trace_0_{}", i)];
+            let Json::Obj(top) = parse_json(jtxt).unwrap() else { panic!("obj") };
+            let Json::Arr(steps) = field(&top, "steps") else { panic!("steps") };
+            let state_headers = ttxt.lines().filter(|l| l.starts_with("STATE_")).count();
+            assert_eq!(state_headers, steps.len() + 1, "tla and json traces should have same non-stuttering length");
+        }
     }
 }

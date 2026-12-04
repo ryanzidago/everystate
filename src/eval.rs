@@ -615,7 +615,7 @@ impl Evaluator {
                     break;
                 }
             }
-            if !node.env {
+            if !node.env && node.name != self.enabled_mark {
                 if let Bind::Val(v) = &node.val {
                     let val = self.unthunk(v).unwrap_or_else(|_| v.clone());
                     out.push((node.name, val));
@@ -2894,7 +2894,7 @@ impl Evaluator {
             E::Quant { forall, bounds, body } => {
                 let body: N = body;
                 if !*forall {
-                    if self.record_bindings.get() {
+                    if self.record_bindings.get() && self.in_enabled.get() == 0 {
                         self.for_bindings(bounds, ctx, &mut |c| {
                             let saved = self.quant_bindings.borrow().len();
                             let added = self.collect_ctx_bindings(c, ctx);
